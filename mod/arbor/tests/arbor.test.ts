@@ -92,3 +92,11 @@ test('without arbor.py the mod stays out of the way', async ($, on) => {
   expect(r.result).toBe('whole file')
   expect(runs).toEqual([])
 })
+
+test('style_check tool runs arbor.py style check via stdin', async ($, on) => {
+  const runs: string[][] = []
+  world(on, runs)
+  await started($)
+  await $.tool.call({ tool: 'mcp__arbor__style_check', text: 'Important to note: robust seamless solution.' } as never)
+  expect(runs).toContainEqual(['python', 'arbor.py', 'style', 'check', '--stdin'])
+})

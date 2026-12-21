@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -677,13 +678,244 @@ def _memory_ring_weight(rel: str) -> float:
     return 1.0
 
 
-def _retrieve(root: Path, query: str, top: int,
-              memory_only: bool) -> list[tuple[float, str, str, str]]:
+_VALID_FROM_RE = re.compile(r"(?mi)^-\s*Valid-From:\s*(\d{4}-\d{2}-\d{2})\b")
+_VALID_UNTIL_RE = re.compile(r"(?mi)^-\s*Valid-Until:\s*(\d{4}-\d{2}-\d{2})\b")
+_SUPERSEDED_BY_RE = re.compile(rf"(?mi)^-\s*Superseded-By:\s*({ID_PATTERN})\b")
+_STATUS_LINE_RE = re.compile(r"(?mi)^-\s*Status:\s*([^\n]+)")
+_ENTRY_DATE_RE = re.compile(r"-(\d{4})(\d{2})(\d{2})-\d{3}$")
+_STALE_STATUSES = frozenset({"superseded", "obsolete", "deprecated"})
+MEMORY_DB_REL = Path(".arbor") / "memory.sqlite"
+SCRATCH_DIR_REL = Path(".arbor") / "scratch"
+SCRATCH_MAX_AGE_HOURS = 24.0
+
+
+def _id_date(entry_id: str) -> str:
+    m = _ENTRY_DATE_RE.search(entry_id)
+    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else ""
+
+
+def _superseded_map(memory: Path) -> dict[str, str]:
+    """Map target_id -> newest superseding_id from `Relations: supersedes:<ID>` edges."""
+    if not memory.is_dir():
+        return {}
+    _ids, edges, _issues = _relations_graph(memory)
+    result: dict[str, str] = {}
+    for source, rels in edges.items():
+        for rtype, target in rels:
+            if rtype == "supersedes":
+                prev = result.get(target)
+                if not prev or source > prev:
+                    result[target] = source
+    return result
+
+
+def _entry_validity(
+    block: str,
+    entry_id: str = "",
+    superseded: dict[str, str] | None = None,
+    as_of: str | None = None,
+) -> tuple[bool, str]:
+    """Check whether a memory block is valid now (or on ISO date `as_of`)."""
+    head_id = entry_id
+    if not head_id:
+        hm = ID_HEAD_RE.search(block)
+        if hm:
+            head_id = hm.group(1)
+    ref_date = as_of or datetime.date.today().isoformat()
+
+    vf_m = _VALID_FROM_RE.search(block)
+    if vf_m and as_of and ref_date < vf_m.group(1):
+        return False, f"valid-from:{vf_m.group(1)}"
+
+    vu_m = _VALID_UNTIL_RE.search(block)
+    if vu_m and ref_date > vu_m.group(1):
+        return False, f"expired:{vu_m.group(1)}"
+
+    sb_m = _SUPERSEDED_BY_RE.search(block)
+    by_id = sb_m.group(1) if sb_m else (superseded.get(head_id, "") if head_id and superseded else "")
+    if by_id:
+        by_date = _id_date(by_id)
+        if not as_of or not by_date or by_date <= as_of:
+            return False, f"superseded-by:{by_id}"
+
+    st_m = _STATUS_LINE_RE.search(block)
+    if st_m and st_m.group(1).strip().lower() in _STALE_STATUSES and not as_of:
+        return False, f"status:{st_m.group(1).strip().lower()}"
+
+    return True, ""
+
+
+def _git_short_commit(root: Path) -> str:
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _fts5_available() -> bool:
+    try:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE VIRTUAL TABLE _t USING fts5(x)")
+            return True
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def _sync_memory_fts(root: Path, rebuild: bool = False) -> dict[str, object]:
+    """Build or stat-sync `.arbor/memory.sqlite` (FTS5 cache over Markdown vault)."""
+    if not _fts5_available():
+        return {"ok": False, "backend": "lexical", "reason": "sqlite3 built without FTS5"}
+    db_path = root / MEMORY_DB_REL
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    if rebuild and db_path.exists():
+        db_path.unlink()
+    superseded = _superseded_map(root / "memory")
+    current_files: dict[str, tuple[Path, int, int]] = {}
+    for path in _iter_search_files(root, memory_only=True):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        rel = path.relative_to(root).as_posix()
+        current_files[rel] = (path, st.st_mtime_ns, st.st_size)
+
+    indexed = removed = blocks_count = 0
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS files (rel TEXT PRIMARY KEY, mtime_ns INTEGER, size INTEGER)"
+        )
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5("
+            "rel UNINDEXED, heading, entry_id UNINDEXED, status UNINDEXED, "
+            "valid_from UNINDEXED, valid_until UNINDEXED, body, "
+            "tokenize='unicode61 remove_diacritics 2')"
+        )
+        known = {row[0]: (row[1], row[2]) for row in conn.execute("SELECT rel, mtime_ns, size FROM files")}
+        stale_rels = [rel for rel in known if rel not in current_files]
+        for rel in stale_rels:
+            conn.execute("DELETE FROM blocks_fts WHERE rel = ?", (rel,))
+            conn.execute("DELETE FROM files WHERE rel = ?", (rel,))
+            removed += 1
+        for rel, (path, mtime_ns, size) in current_files.items():
+            if not rebuild and known.get(rel) == (mtime_ns, size):
+                continue
+            try:
+                text = read_text(path)
+            except OSError:
+                continue
+            conn.execute("DELETE FROM blocks_fts WHERE rel = ?", (rel,))
+            for heading, block in _split_blocks(text):
+                hm = ID_HEAD_RE.search(block)
+                eid = hm.group(1) if hm else ""
+                sm = _STATUS_LINE_RE.search(block)
+                status = sm.group(1).strip().lower() if sm else ""
+                vfm = _VALID_FROM_RE.search(block)
+                vum = _VALID_UNTIL_RE.search(block)
+                conn.execute(
+                    "INSERT INTO blocks_fts (rel, heading, entry_id, status, valid_from, valid_until, body) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (rel, heading, eid, status, vfm.group(1) if vfm else "",
+                     vum.group(1) if vum else "", block),
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO files (rel, mtime_ns, size) VALUES (?, ?, ?)",
+                (rel, mtime_ns, size),
+            )
+            indexed += 1
+        conn.commit()
+        blocks_count = int(conn.execute("SELECT COUNT(*) FROM blocks_fts").fetchone()[0])
+    finally:
+        conn.close()
+    return {
+        "ok": True,
+        "backend": "fts5",
+        "db": MEMORY_DB_REL.as_posix(),
+        "files": len(current_files),
+        "updated": indexed,
+        "removed": removed,
+        "blocks": blocks_count,
+        "superseded_edges": len(superseded),
+    }
+
+
+def _fts_query_expr(query: str) -> str:
+    terms = []
+    seen = set()
+    for t in _tokenize(query):
+        if len(t) < 2 or t in seen:
+            continue
+        seen.add(t)
+        safe = t.replace('"', "")
+        if safe:
+            terms.append(f'"{safe}"*')
+    return " OR ".join(terms[:12])
+
+
+def _retrieve_fts(
+    root: Path,
+    query: str,
+    top: int,
+    superseded: dict[str, str],
+    as_of: str | None = None,
+    include_superseded: bool = False,
+) -> list[tuple[float, str, str, str]] | None:
+    db_path = root / MEMORY_DB_REL
+    if not db_path.is_file():
+        return None
+    expr = _fts_query_expr(query)
+    if not expr:
+        return []
+    try:
+        _sync_memory_fts(root, rebuild=False)
+        conn = sqlite3.connect(str(db_path))
+        try:
+            rows = conn.execute(
+                "SELECT rel, heading, entry_id, body, bm25(blocks_fts, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0) "
+                "FROM blocks_fts WHERE blocks_fts MATCH ? ORDER BY bm25(blocks_fts) LIMIT ?",
+                (expr, max(top * 4, 24)),
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    scored: list[tuple[float, str, str, str]] = []
+    for rel, heading, eid, body, rank in rows:
+        if not include_superseded:
+            valid, _reason = _entry_validity(body, eid, superseded, as_of)
+            if not valid:
+                continue
+        # bm25() returns smaller/more-negative values for better matches.
+        score = max(0.01, -float(rank) if rank is not None else 0.1) * _memory_ring_weight(rel)
+        scored.append((score, rel, heading, body))
+    scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return scored[:top]
+
+
+def _retrieve(
+    root: Path,
+    query: str,
+    top: int,
+    memory_only: bool,
+    as_of: str | None = None,
+    include_superseded: bool = False,
+) -> list[tuple[float, str, str, str]]:
     """Return the top-k (score, relpath, heading, block) matches for a query.
 
-    Scoring is query-term frequency normalized by sqrt(block length): a short,
-    on-topic block outranks a long one that mentions the term once. Deterministic
-    and cheap -- no model, no network."""
+    Uses the stat-synced SQLite FTS5 cache (`.arbor/memory.sqlite`) when present,
+    falling back to deterministic lexical scoring. Filters superseded/expired
+    entries unless `include_superseded=True`."""
+    superseded = _superseded_map(root / "memory") if not include_superseded else {}
+    fts_hits = _retrieve_fts(root, query, top, superseded, as_of, include_superseded)
+    if fts_hits is not None:
+        return fts_hits
     qterms = set(_tokenize(query))
     if not qterms:
         return []
@@ -695,12 +927,14 @@ def _retrieve(root: Path, query: str, top: int,
         except OSError:
             continue
         for heading, block in _split_blocks(text):
+            if not include_superseded:
+                valid, _reason = _entry_validity(block, superseded=superseded, as_of=as_of)
+                if not valid:
+                    continue
             words = _tokenize(block)
             hits = sum(1 for w in words if w in qterms)
             if not hits:
                 continue
-            # A query term in the section heading is a stronger relevance signal
-            # than one buried in the body -- count heading hits twice.
             head_hits = sum(1 for w in _tokenize(heading) if w in qterms)
             score = ((hits + head_hits) / (len(words) ** 0.5)) * _memory_ring_weight(rel)
             scored.append((score, rel, heading, block))
@@ -740,15 +974,36 @@ def cmd_memory_context(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_memory_index(args: argparse.Namespace) -> int:
+    """Build or refresh `.arbor/memory.sqlite` (FTS5 cache over Markdown notes)."""
+    root = _project_root(args.path)
+    res = _sync_memory_fts(root, rebuild=bool(args.rebuild))
+    if res["ok"]:
+        text = (f"# memory index ({res['backend']}): {res['files']} file(s), "
+                f"{res['blocks']} block(s), updated={res['updated']}, removed={res['removed']} "
+                f"-> {res['db']}")
+    else:
+        text = f"# memory index unavailable: {res.get('reason', 'error')} (using lexical fallback)"
+    _emit(args, res, text)
+    return 0 if res["ok"] else 1
+
+
 def cmd_memory_query(args: argparse.Namespace) -> int:
     """Search durable notes locally without a model or network."""
     root = _project_root(args.path)
+    as_of = getattr(args, "as_of", None)
+    include_superseded = bool(getattr(args, "include_superseded", False))
+    backend = "fts5" if (root / MEMORY_DB_REL).is_file() else "lexical"
     hits = _retrieve(root, args.question, top=args.top,
-                     memory_only=True)
+                     memory_only=True, as_of=as_of,
+                     include_superseded=include_superseded)
     if args.json:
         print(json.dumps({
             "query": args.question,
             "scope": "memory",
+            "backend": backend,
+            "as_of": as_of,
+            "include_superseded": include_superseded,
             "hits": [{"score": round(s, 4), "path": rel, "heading": h,
                       "snippet": b[:800]} for s, rel, h, b in hits],
         }, ensure_ascii=False, indent=2))
@@ -767,7 +1022,11 @@ def cmd_memory_query(args: argparse.Namespace) -> int:
     rendered = _render_hits(hits)
     print(rendered)
     print(f"\n# {len(hits)} block(s) "
-          f"(local retrieval, no LLM)")
+          f"(local retrieval, no LLM"
+          + (f", {backend}" if backend == "fts5" else "")
+          + (f", as-of {as_of}" if as_of else "")
+          + (", incl. superseded" if include_superseded else "")
+          + ")")
     return 0
 
 
@@ -1057,6 +1316,15 @@ def cmd_memory_add(args: argparse.Namespace) -> int:
     for key in order:
         fields[key] = given.pop(key, today.isoformat() if key == "Date" else "")
     fields.update(given)
+    if getattr(args, "valid_until", None):
+        fields["Valid-Until"] = str(args.valid_until)
+    if getattr(args, "provenance", False):
+        commit = _git_short_commit(_project_root(args.path))
+        if commit:
+            fields.setdefault("Commit", commit)
+        session_id = os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or ""
+        if session_id:
+            fields.setdefault("Session", session_id[:16])
     fields.setdefault("Relations", "")
     fields.setdefault("Links", "")
     with _VaultLock(memory):
@@ -1093,9 +1361,16 @@ def cmd_memory_list(args: argparse.Namespace) -> int:
     memory = _memory_root(args.path)
     types = {t.strip().upper() for t in (args.type or "").split(",") if t.strip()}
     statuses = {s.strip().lower() for s in (args.status or "").split(",") if s.strip()}
+    as_of = getattr(args, "as_of", None)
+    include_superseded = bool(getattr(args, "include_superseded", False))
+    superseded = _superseded_map(memory) if not include_superseded else {}
     rows: list[dict[str, object]] = []
     for note in _entry_notes(memory, include_archive=args.include_archive):
         for eid, block in _entry_blocks(read_text(note)):
+            if not include_superseded:
+                valid, _reason = _entry_validity(block, eid, superseded, as_of)
+                if not valid:
+                    continue
             entry = _parse_entry(eid, block)
             if types and entry["type"] not in types:
                 continue
@@ -3593,9 +3868,10 @@ def _key_hint(key: str) -> str:
     return f"sk-or-...{key[-4:]}" if key else ""
 
 
-def _jev_entries(memory: Path) -> list[dict]:
-    """Every `## ` section of the vault's journals: {file, title, body}."""
+def _jev_entries(memory: Path, include_superseded: bool = False) -> list[dict]:
+    """Every valid `## ` section of the vault's journals: {file, title, body}."""
     entries = []
+    superseded = _superseded_map(memory) if not include_superseded else {}
     for name in JEV_FILES:
         path = memory / name
         if not path.is_file():
@@ -3606,7 +3882,12 @@ def _jev_entries(memory: Path) -> list[dict]:
             if "template" in mark.group(1).lower() or "YYYYMMDD" in mark.group(1):
                 continue
             end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
-            entries.append({"file": name, "title": mark.group(1), "body": text[mark.start():end].strip()})
+            body = text[mark.start():end].strip()
+            if not include_superseded:
+                valid, _reason = _entry_validity(body, superseded=superseded)
+                if not valid:
+                    continue
+            entries.append({"file": name, "title": mark.group(1), "body": body})
     return entries
 
 
@@ -4205,6 +4486,570 @@ def cmd_jev(args: argparse.Namespace) -> int:
                 "additionalContext": _jev_inject_text(chosen, int(_jev_config(root)["body_chars"]))}}))
     except Exception:  # noqa: BLE001 - a hook must never break the agent loop
         pass
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Output style: opt-in Caveman-inspired terse output + Sepia-lite anti-slop rules
+# and a deterministic, model-free prose linter. Zero model calls, zero dependencies.
+# ---------------------------------------------------------------------------
+
+
+STYLE_TERSE_MODES = ("off", "lite", "full", "ultra")
+STYLE_HUMAN_MODES = ("off", "light", "docs", "review")
+STYLE_LANGS = ("ru", "en")
+STYLE_DEFAULTS = {"terse": "off", "human": "off", "lang": "ru"}
+
+_STYLE_TERSE_PROMPTS: dict[str, dict[str, str]] = {
+    "en": {
+        "lite": (
+            "Output terse (lite): drop greetings, hedging, pleasantries, and recaps. "
+            "Keep normal grammar and concise sentences. Preserve code, paths, commands, IDs, and errors verbatim."
+        ),
+        "full": (
+            "Output terse (full): answer first (`[thing] [action] [reason]`). "
+            "No greetings, filler, hedging, or closers. Drop optional articles and connectives; fragments OK. "
+            "One idea per sentence. Never alter code, paths, commands, numbers, IDs, or exact error strings."
+        ),
+        "ultra": (
+            "Output terse (ultra): telegraphic max density. Zero filler or grammar fluff. "
+            "Use arrows (`→`) and standard dev shorthand (`cfg`, `fn`, `req`, `res`, `db`, `auth`, `impl`). "
+            "State each fact once. Preserve code, paths, commands, numbers, IDs, and exact errors verbatim."
+        ),
+    },
+    "ru": {
+        "lite": (
+            "Стиль ответа — сжатый (lite): без приветствий, воды, оговорок и пересказа вопроса. "
+            "Сохраняй нормальную грамматику и короткие фразы. Код, пути, команды, ID и тексты ошибок — дословно."
+        ),
+        "full": (
+            "Стиль ответа — сжатый (full): сначала ответ (`[суть] [действие] [причина]`). "
+            "Без вступлений, вежливого шума и концовок; допускаются короткие фрагменты без лишних связок. "
+            "Одна мысль — одна фраза. Код, пути, команды, числа, ID и точные ошибки не менять."
+        ),
+        "ultra": (
+            "Стиль ответа — сжатый (ultra): телеграфный максимум плотности. Без связок и воды. "
+            "Используй стрелки (`→`) и короткие термины (`cfg`, `fn`, `req`, `res`, `db`, `auth`, `impl`). "
+            "Каждый факт — один раз. Код, пути, команды, числа, ID и точные ошибки — дословно."
+        ),
+    },
+}
+
+_STYLE_HUMAN_PROMPTS: dict[str, dict[str, str]] = {
+    "en": {
+        "light": (
+            "Prose (sepia-lite): deletion beats addition. Cut AI fillers, throat-clearing openers, "
+            "balanced triplets, em-dash spam, and inflated significance. Vary sentence length. "
+            "Prefer concrete facts and active verbs; keep code and numbers exact."
+        ),
+        "docs": (
+            "Prose (sepia-lite/docs): utilitarian register for PRs, release notes, postmortems, and docs. "
+            "State what changed, impact, and verification directly. No hype, no generic summaries, no filler transitions."
+        ),
+        "review": (
+            "Prose (sepia-lite/review): flag structural and lexical AI tells without altering facts or code. "
+            "Point out filler openers, clichés, triplet cadence, and vague claims."
+        ),
+    },
+    "ru": {
+        "light": (
+            "Текст (sepia-lite): удаление лучше добавления. Убирай AI-штампы, пустые вступления, "
+            "искусственные тройки перечисления, злоупотребление тире и напыщенные обобщения. "
+            "Чередуй длину фраз, пиши конкретно и по делу; код и числа не трогай."
+        ),
+        "docs": (
+            "Текст (sepia-lite/docs): сухой рабочий регистр для PR, релиз-нотов, постмортемов и доков. "
+            "Сразу: что изменилось, эффект, как проверено. Без маркетинга, пустых вступлений и штампов."
+        ),
+        "review": (
+            "Текст (sepia-lite/review): отмечай признаки шаблонного AI-текста, не меняя факты и код. "
+            "Указывай на водянистые зачины, штампы, однообразный ритм троек и расплывчатые оценки."
+        ),
+    },
+}
+
+# Deterministic anti-slop patterns (Sepia-lite lexical/structural tells, RU + EN).
+_SLOP_OPENERS_RE = re.compile(
+    r"^\s*(?:"
+    r"sure[,!.\s]+i(?:'d| would)\s+be\s+happy\s+to|"
+    r"certainly[,!.\s]|"
+    r"great\s+question[,!.\s]|"
+    r"of\s+course[,!.\s]|"
+    r"let's\s+dive\s+in|"
+    r"in\s+today's\s+fast-paced|"
+    r"конечно[,!.\s]+(?:с\s+радостью|рад)|"
+    r"отличный\s+вопрос[,!.\s]|"
+    r"безусловно[,!.\s]|"
+    r"давайте\s+(?:разбер[её]мся|погрузимся)"
+    r")",
+    re.IGNORECASE,
+)
+
+_SLOP_PHRASES: tuple[tuple[str, str], ...] = (
+    # English AI tells
+    (r"\bit(?:'s| is)\s+important\s+to\s+note\b", "filler-note"),
+    (r"\bit\s+is\s+worth\s+noting\b", "filler-note"),
+    (r"\bin\s+conclusion\b", "filler-transition"),
+    (r"\bfurthermore\b", "filler-transition"),
+    (r"\bmoreover\b", "filler-transition"),
+    (r"\badditionally\b", "filler-transition"),
+    (r"\bdelve(?:\s+into)?\b", "cliche"),
+    (r"\bseamlessly(?:\s+integrat\w+)?\b", "hype"),
+    (r"\bcomprehensive\s+solution\b", "hype"),
+    (r"\bgame[- ]chang\w+\b", "hype"),
+    (r"\btapestry\b", "cliche"),
+    (r"\bever[- ]evolving\s+landscape\b", "cliche"),
+    (r"\bcrucial\s+role\b", "hype"),
+    (r"\bpivotal\b", "hype"),
+    (r"\btestament\s+to\b", "cliche"),
+    (r"\bunder\s+the\s+hood\b", "cliche"),
+    (r"\bunlock\s+the\s+(?:full\s+)?potential\b", "hype"),
+    (r"\bstreamline\b", "buzzword"),
+    (r"\bleverage\b", "buzzword"),
+    (r"\brobust\b", "buzzword"),
+    (r"\bi\s+hope\s+this\s+helps\b", "ceremony"),
+    (r"\bfeel\s+free\s+to\s+ask\b", "ceremony"),
+    # Russian AI tells
+    (r"важно\s+отметить", "filler-note"),
+    (r"стоит\s+отметить", "filler-note"),
+    (r"необходимо\s+подчеркнуть", "filler-note"),
+    (r"следует\s+учитывать", "filler-note"),
+    (r"в\s+заключение\b", "filler-transition"),
+    (r"подводя\s+итог", "filler-transition"),
+    (r"кроме\s+того", "filler-transition"),
+    (r"более\s+того", "filler-transition"),
+    (r"бесшовно", "hype"),
+    (r"ключевую\s+роль", "hype"),
+    (r"комплексн(?:ое|ый|ая|ую)\s+(?:решени[еяюй]|подход[а-яё]*)", "hype"),
+    (r"играет\s+важную\s+роль", "hype"),
+    (r"открывает\s+новые\s+возможности", "hype"),
+    (r"повыша(?:ет|я)\s+эффективность", "vague-claim"),
+    (r"в\s+современном\s+мире", "cliche"),
+    (r"погрузимс[яь]\s+в", "cliche"),
+    (r"не\s+стесняйтесь\s+спрашивать", "ceremony"),
+    (r"надеюсь,?\s+это\s+поможет", "ceremony"),
+    (r"буду\s+рад\s+помочь", "ceremony"),
+)
+_SLOP_PHRASE_RES = tuple((re.compile(pat, re.IGNORECASE), kind) for pat, kind in _SLOP_PHRASES)
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_TRIPLET_RE = re.compile(
+    r"\b[a-zа-яё]{3,}(?:\s+[a-zа-яё]{2,})?,\s+"
+    r"[a-zа-яё]{3,}(?:\s+[a-zа-яё]{2,})?,?\s+"
+    r"(?:and|or|и|или)\s+[a-zа-яё]{3,}(?:\s+[a-zа-яё]{2,})?(?:[.!;]|$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _style_config(root: Path) -> dict[str, str]:
+    config = dict(STYLE_DEFAULTS)
+    saved = _config_read(root).get("style")
+    if isinstance(saved, dict):
+        terse = str(saved.get("terse", config["terse"])).lower()
+        human = str(saved.get("human", config["human"])).lower()
+        lang = str(saved.get("lang", config["lang"])).lower()
+        if terse in STYLE_TERSE_MODES:
+            config["terse"] = terse
+        if human in STYLE_HUMAN_MODES:
+            config["human"] = human
+        if lang in STYLE_LANGS:
+            config["lang"] = lang
+    return config
+
+
+def _style_prompt_text(terse: str, human: str, lang: str = "ru") -> str:
+    use_lang = lang if lang in STYLE_LANGS else "ru"
+    parts: list[str] = []
+    if terse in _STYLE_TERSE_PROMPTS[use_lang]:
+        parts.append(_STYLE_TERSE_PROMPTS[use_lang][terse])
+    if human in _STYLE_HUMAN_PROMPTS[use_lang]:
+        parts.append(_STYLE_HUMAN_PROMPTS[use_lang][human])
+    if terse != "off" and human != "off":
+        note = (
+            "Приоритет: сжатый режим для ответов в чате; правила human/sepia-lite — для прозы, PR, доков и релиз-нотов."
+            if use_lang == "ru"
+            else "Scope: terse rules apply to chat replies; human/sepia-lite rules apply to prose, PRs, docs, and release notes."
+        )
+        parts.append(note)
+    return "\n".join(parts)
+
+
+def _strip_code_for_style(text: str) -> str:
+    no_fenced = _FENCED_CODE_RE.sub(" ", text)
+    return _INLINE_CODE_RE.sub(" ", no_fenced)
+
+
+def analyze_prose_style(text: str) -> dict[str, object]:
+    """Deterministic Sepia-lite anti-slop check over prose (code blocks excluded)."""
+    prose = _strip_code_for_style(text)
+    words = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", prose)
+    word_count = len(words)
+    issues: list[dict[str, object]] = []
+    penalty = 0
+
+    first_line = next((ln for ln in prose.splitlines() if ln.strip()), "")
+    if first_line and _SLOP_OPENERS_RE.search(first_line):
+        issues.append({"kind": "opener", "match": first_line.strip()[:80], "hint": "remove preamble"})
+        penalty += 15
+
+    phrase_hits = 0
+    for regex, kind in _SLOP_PHRASE_RES:
+        for m in regex.finditer(prose):
+            phrase_hits += 1
+            if len(issues) < 40:
+                issues.append({"kind": kind, "match": m.group(0), "hint": "delete or replace with concrete fact"})
+    penalty += min(50, phrase_hits * 8)
+
+    em_dashes = prose.count("—") + len(re.findall(r"\s--\s", prose))
+    if word_count >= 25 and em_dashes >= 3 and (em_dashes / max(1, word_count)) > 0.02:
+        issues.append({
+            "kind": "em-dash-density",
+            "match": f"{em_dashes} dashes / {word_count} words",
+            "hint": "replace excess em dashes with periods or commas",
+        })
+        penalty += 10
+
+    triplets = [m.group(0).strip() for m in _TRIPLET_RE.finditer(prose)]
+    if len(triplets) >= 2:
+        issues.append({
+            "kind": "triplet-cadence",
+            "match": f"{len(triplets)} triplets (e.g. {triplets[0][:60]})",
+            "hint": "break repetitive rule-of-three rhythm",
+        })
+        penalty += min(15, (len(triplets) - 1) * 5)
+
+    sentences = [s.strip() for s in re.split(r"[.!?]+(?:\s+|$)", prose) if len(s.split()) >= 4]
+    if len(sentences) >= 4:
+        lengths = [len(s.split()) for s in sentences]
+        mean = sum(lengths) / len(lengths)
+        var = sum((x - mean) ** 2 for x in lengths) / len(lengths)
+        std = var ** 0.5
+        if mean >= 8 and std < 2.2:
+            issues.append({
+                "kind": "flat-rhythm",
+                "match": f"avg {mean:.1f} words, std {std:.1f}",
+                "hint": "vary sentence length for natural pacing",
+            })
+            penalty += 10
+
+    score = min(100, penalty)
+    verdict = "clean" if score < 15 else "light-slop" if score < 40 else "heavy-slop"
+    return {
+        "words": word_count,
+        "sentences": len(sentences),
+        "em_dashes": em_dashes,
+        "slop_score": score,
+        "verdict": verdict,
+        "issues": issues,
+    }
+
+
+def _render_style_check(report: dict[str, object]) -> str:
+    lines = [
+        f"style check: {report['verdict']} (slop_score={report['slop_score']}/100, "
+        f"words={report['words']}, sentences={report['sentences']}, em_dashes={report['em_dashes']})"
+    ]
+    for item in report["issues"]:  # type: ignore[union-attr]
+        lines.append(f"- [{item['kind']}] {item['match']} -> {item['hint']}")
+    if not report["issues"]:
+        lines.append("- no AI-slop tells detected")
+    return "\n".join(lines)
+
+
+def cmd_style(args: argparse.Namespace) -> int:
+    root = _project_root(args.path)
+    sub = args.style_cmd
+    if sub == "status":
+        cfg = _style_config(root)
+        prompt = _style_prompt_text(cfg["terse"], cfg["human"], cfg["lang"])
+        payload = {**cfg, "active": bool(prompt), "est_tokens": est_tokens(prompt) if prompt else 0}
+        text = (
+            f"terse: {cfg['terse']}  human: {cfg['human']}  lang: {cfg['lang']}  "
+            f"(active: {payload['active']}, ~{payload['est_tokens']} tokens)"
+        )
+        _emit(args, payload, text)
+        return 0
+    if sub == "set":
+        data = _config_read(root)
+        cfg = _style_config(root)
+        if args.terse is not None:
+            cfg["terse"] = args.terse
+        if args.human is not None:
+            cfg["human"] = args.human
+        if args.lang is not None:
+            cfg["lang"] = args.lang
+        data["style"] = cfg
+        _config_write(root, data)
+        prompt = _style_prompt_text(cfg["terse"], cfg["human"], cfg["lang"])
+        payload = {**cfg, "active": bool(prompt), "est_tokens": est_tokens(prompt) if prompt else 0}
+        _emit(args, payload,
+              f"# style saved -> terse={cfg['terse']}, human={cfg['human']}, lang={cfg['lang']} "
+              f"(~{payload['est_tokens']} tokens)")
+        return 0
+    if sub == "reset":
+        data = _config_read(root)
+        data["style"] = dict(STYLE_DEFAULTS)
+        _config_write(root, data)
+        _emit(args, dict(STYLE_DEFAULTS), "# style reset: terse=off, human=off")
+        return 0
+    if sub == "prompt":
+        cfg = _style_config(root)
+        terse = args.terse or cfg["terse"]
+        human = args.human or cfg["human"]
+        lang = args.lang or cfg["lang"]
+        prompt = _style_prompt_text(terse, human, lang)
+        payload = {"terse": terse, "human": human, "lang": lang,
+                   "prompt": prompt, "est_tokens": est_tokens(prompt) if prompt else 0}
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif prompt:
+            print(prompt)
+        return 0
+    if sub == "check":
+        if args.text is not None:
+            content = args.text
+        elif args.file:
+            p = Path(args.file)
+            if not p.is_file():
+                return _fail(f"file not found: {args.file}")
+            content = read_text(p)
+        else:
+            content = sys.stdin.read()
+        report = analyze_prose_style(content)
+        _emit(args, report, _render_style_check(report))
+        return 0
+    # hook: silent unless terse or human is enabled; never blocks the prompt.
+    try:
+        cfg = _style_config(root)
+        prompt = _style_prompt_text(cfg["terse"], cfg["human"], cfg["lang"])
+        if prompt:
+            _hook_json("UserPromptSubmit", additionalContext=f"[arbor style]\n{prompt}")
+    except Exception:  # noqa: BLE001 - a hook must never break the agent loop
+        pass
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI output compression & sandbox scratch stash: shrink noisy terminal output
+# before it enters context and offload heavy logs/JSON/CSV dumps to `.arbor/scratch/`.
+# ---------------------------------------------------------------------------
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_IMPORTANT_LINE_RE = re.compile(
+    r"(?i)(?:error|fail(?:ed|ure)?|exception|traceback|assert(?:ion)?|panic|fatal|"
+    r"warn(?:ing)?|diff --git|^@@\s|^\+\+\+ |^--- |passed.*failed|\d+\s+failed|\d+\s+error)"
+)
+_NOISE_LINE_RE = re.compile(
+    r"^(?:\s*$|[\s.=*#_-]{8,}$|downloading\s|collecting\s|using cached\s|"
+    r"requirement already satisfied|added \d+ packages|audited \d+ packages|"
+    r"\[[=>\s-]+\]\s*\d+%|.*\bPASSED\b\s*(?:\[\s*\d+%\])?$)"
+)
+
+
+def _prune_scratch(scratch: Path, max_age_hours: float = SCRATCH_MAX_AGE_HOURS) -> int:
+    if not scratch.is_dir():
+        return 0
+    cutoff = time.time() - max_age_hours * 3600
+    removed = 0
+    for item in scratch.iterdir():
+        if not item.is_file():
+            continue
+        try:
+            if item.stat().st_mtime < cutoff:
+                item.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _summarize_dump_schema(raw: str) -> str:
+    stripped = raw.strip()
+    if not stripped:
+        return "empty"
+    if stripped[0] in "{[":
+        try:
+            data = json.loads(stripped)
+            if isinstance(data, dict):
+                keys = list(data.keys())[:12]
+                extra = f", +{len(data) - 12}" if len(data) > 12 else ""
+                return f"json object ({len(data)} keys: {', '.join(map(str, keys))}{extra})"
+            if isinstance(data, list):
+                first = f"item keys: {', '.join(map(str, list(data[0].keys())[:10]))}" if data and isinstance(data[0], dict) else ""
+                return f"json array ({len(data)} items{'; ' + first if first else ''})"
+        except json.JSONDecodeError:
+            pass
+    lines = stripped.splitlines()
+    if len(lines) >= 2 and lines[0].count(",") >= 2:
+        return f"csv-like ({len(lines)} lines, header: {lines[0][:120]})"
+    if len(lines) >= 2 and lines[0].startswith("{") and lines[1].startswith("{"):
+        try:
+            obj = json.loads(lines[0])
+            if isinstance(obj, dict):
+                return f"jsonl ({len(lines)} rows, keys: {', '.join(map(str, list(obj.keys())[:10]))})"
+        except json.JSONDecodeError:
+            pass
+    return f"text/log ({len(lines)} lines)"
+
+
+def _stash_output(root: Path, raw: str, label: str = "output") -> Path:
+    scratch = root / SCRATCH_DIR_REL
+    scratch.mkdir(parents=True, exist_ok=True)
+    _prune_scratch(scratch)
+    safe_label = re.sub(r"[^A-Za-z0-9_.-]+", "-", label).strip("-")[:32] or "output"
+    digest = hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:8]
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = scratch / f"{stamp}-{safe_label}-{digest}.log"
+    path.write_text(raw, encoding="utf-8", errors="replace")
+    return path
+
+
+def compress_cli_output(
+    raw: str,
+    max_lines: int = 80,
+    max_chars: int = 6000,
+) -> tuple[str, dict[str, object]]:
+    """Strip ANSI/progress noise and collapse repeats while preserving errors and diffs."""
+    cleaned = _ANSI_RE.sub("", raw)
+    # Keep only the final frame of carriage-return progress lines.
+    normalized_lines = [line.split("\r")[-1].rstrip() for line in cleaned.splitlines()]
+    in_traceback = False
+    kept: list[str] = []
+    dropped_noise = 0
+    prev = None
+    repeat = 0
+
+    def flush_repeat() -> None:
+        nonlocal repeat
+        if repeat > 1:
+            kept.append(f"... (previous line repeated {repeat} more times)")
+        repeat = 0
+
+    for line in normalized_lines:
+        if line.lstrip().startswith("Traceback (most recent call last):"):
+            in_traceback = True
+        if in_traceback and not line.strip():
+            in_traceback = False
+        important = in_traceback or bool(_IMPORTANT_LINE_RE.search(line))
+        if not important and _NOISE_LINE_RE.match(line):
+            dropped_noise += 1
+            continue
+        if line == prev and not important:
+            repeat += 1
+            continue
+        flush_repeat()
+        kept.append(line)
+        prev = line
+    flush_repeat()
+
+    truncated_lines = 0
+    if len(kept) > max_lines:
+        important_kept = [ln for ln in kept if _IMPORTANT_LINE_RE.search(ln)]
+        head_n = max(10, max_lines // 2)
+        tail_n = max(10, max_lines - head_n)
+        middle = [ln for ln in important_kept if ln not in kept[:head_n] and ln not in kept[-tail_n:]]
+        truncated_lines = len(kept) - head_n - tail_n - len(middle[:20])
+        kept = (
+            kept[:head_n]
+            + ([f"... ({max(0, truncated_lines)} line(s) omitted; showing key errors) ..."] if truncated_lines > 0 else [])
+            + middle[:20]
+            + kept[-tail_n:]
+        )
+
+    out = "\n".join(kept)
+    truncated_chars = len(out) > max_chars
+    if truncated_chars:
+        half = max(200, (max_chars - 80) // 2)
+        out = out[:half].rstrip() + f"\n... ({len(out) - 2 * half} chars cut) ...\n" + out[-half:].lstrip()
+    raw_len = len(raw)
+    saved_pct = round(100.0 * (1.0 - len(out) / raw_len), 1) if raw_len else 0.0
+    stats: dict[str, object] = {
+        "raw_chars": raw_len,
+        "out_chars": len(out),
+        "raw_lines": len(normalized_lines),
+        "out_lines": len(kept),
+        "dropped_noise": dropped_noise,
+        "truncated": truncated_lines > 0 or truncated_chars,
+        "saved_pct": saved_pct,
+    }
+    return out, stats
+
+
+def cmd_compress(args: argparse.Namespace) -> int:
+    """Compress noisy CLI output from stdin or a wrapped command; stash heavy dumps."""
+    root = _project_root(args.path)
+    exit_code = 0
+    label = args.label or "output"
+    if args.command:
+        label = args.label or Path(args.command[0]).stem
+        resolved = shutil.which(args.command[0]) or args.command[0]
+        cmd = [resolved, *args.command[1:]]
+        proc = subprocess.run(
+            cmd, cwd=str(root), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", check=False,
+        )
+        raw = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+        exit_code = proc.returncode
+    else:
+        raw = sys.stdin.read()
+
+    out, stats = compress_cli_output(raw, max_lines=args.max_lines, max_chars=args.max_chars)
+    stashed_path: str | None = None
+    schema = ""
+    if args.stash or len(raw) > args.stash_above:
+        path = _stash_output(root, raw, label=label)
+        stashed_path = path.relative_to(root).as_posix()
+        schema = _summarize_dump_schema(raw)
+
+    payload = {**stats, "exit_code": exit_code, "stashed": stashed_path, "schema": schema or None, "output": out}
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return exit_code
+    if out:
+        print(out)
+    # Skip the metadata footer on short outputs with low savings so the wrapper never adds tokens.
+    if stashed_path or stats["truncated"] or float(stats["saved_pct"]) >= 10.0:
+        meta = [f"saved {stats['saved_pct']}% ({stats['raw_chars']} -> {stats['out_chars']} chars)"]
+        if stashed_path:
+            meta.append(f"stashed: {stashed_path} [{schema}]")
+            meta.append(f"inspect: python arbor.py scratch show {Path(stashed_path).name}")
+        print(f"\n# [arbor compress] {' | '.join(meta)}")
+    return exit_code
+
+
+def cmd_scratch(args: argparse.Namespace) -> int:
+    """Manage heavy outputs offloaded to `.arbor/scratch/`."""
+    root = _project_root(args.path)
+    scratch = root / SCRATCH_DIR_REL
+    sub = args.scratch_cmd
+    if sub == "list":
+        rows = []
+        if scratch.is_dir():
+            for item in sorted(scratch.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if item.is_file():
+                    st = item.stat()
+                    rows.append({"name": item.name, "bytes": st.st_size,
+                                 "age_min": round((time.time() - st.st_mtime) / 60, 1)})
+        text = "\n".join(f"{r['name']}  ({r['bytes']} B, {r['age_min']}m ago)" for r in rows) or "(empty)"
+        _emit(args, {"files": rows}, text)
+        return 0
+    if sub == "show":
+        target = scratch / Path(args.name).name
+        if not target.is_file():
+            return _fail(f"scratch file not found: {args.name}")
+        lines = read_text(target).splitlines()
+        start = max(1, args.start)
+        end = min(len(lines), start + args.lines - 1)
+        snippet = "\n".join(f"{i}: {lines[i - 1]}" for i in range(start, end + 1))
+        if args.pattern:
+            rx = re.compile(args.pattern, re.IGNORECASE)
+            matched = [f"{i + 1}: {ln}" for i, ln in enumerate(lines) if rx.search(ln)][:args.lines]
+            snippet = "\n".join(matched) or "(no matches)"
+        print(snippet)
+        return 0
+    removed = _prune_scratch(scratch, max_age_hours=0.0 if args.all else args.max_age_hours)
+    _emit(args, {"removed": removed}, f"# scratch cleaned: {removed} file(s) removed")
     return 0
 
 
@@ -6884,12 +7729,23 @@ def main(argv: list[str] | None = None) -> int:
     mem_context.set_defaults(fn=cmd_memory_context)
 
     mem_query = mem_sub.add_parser(
-        "query", help="local top-k retrieval over durable notes (no LLM, no keys)")
+        "query", help="local top-k retrieval over durable notes (FTS5 cache or lexical, no LLM)")
     mem_query.add_argument("question")
     mem_query.add_argument("--path", default=".")
     mem_query.add_argument("--top", type=int, default=5, help="number of blocks to return")
+    mem_query.add_argument("--as-of", dest="as_of", metavar="YYYY-MM-DD",
+                           help="evaluate validity windows on this date")
+    mem_query.add_argument("--include-superseded", action="store_true",
+                           help="include superseded or expired entries")
     mem_query.add_argument("--json", action="store_true")
     mem_query.set_defaults(fn=cmd_memory_query)
+
+    mem_index = mem_sub.add_parser(
+        "index", help="build or refresh `.arbor/memory.sqlite` (SQLite FTS5 cache over Markdown)")
+    mem_index.add_argument("--path", default=".")
+    mem_index.add_argument("--rebuild", action="store_true", help="rebuild index from scratch")
+    mem_index.add_argument("--json", action="store_true")
+    mem_index.set_defaults(fn=cmd_memory_index)
 
     mem_rotate = mem_sub.add_parser("rotate", help="archive closed journal entries")
     mem_rotate.add_argument("path", nargs="?", default=".")
@@ -6924,12 +7780,20 @@ def main(argv: list[str] | None = None) -> int:
 
     mem_add = mem_sub.add_parser("add", help="append a new typed entry, print its ID")
     mem_add.add_argument("--type", required=True, help=", ".join(ENTRY_TYPES))
+    mem_add.add_argument("--valid-until", dest="valid_until", metavar="YYYY-MM-DD",
+                         help="optional expiration date for temporal filtering")
+    mem_add.add_argument("--provenance", action="store_true",
+                         help="stamp current git short commit and session ID")
     entry_writer(mem_add)
     mem_get = mem_sub.add_parser("get", help="show one entry by ID")
     mem_get.add_argument("id")
-    mem_list = mem_sub.add_parser("list", help="list entries (filter by type/status)")
+    mem_list = mem_sub.add_parser("list", help="list entries (filter by type/status/date)")
     mem_list.add_argument("--type", help="comma list, e.g. IDEA,KNW")
     mem_list.add_argument("--status", help="comma list, e.g. idea,in-progress")
+    mem_list.add_argument("--as-of", dest="as_of", metavar="YYYY-MM-DD",
+                          help="evaluate validity windows on this date")
+    mem_list.add_argument("--include-superseded", action="store_true",
+                          help="include superseded or expired entries")
     mem_list.add_argument("--include-archive", action="store_true")
     mem_list.add_argument("--limit", type=int, default=0)
     mem_update = mem_sub.add_parser("update", help="change fields/title/status of an entry")
@@ -7060,6 +7924,66 @@ def main(argv: list[str] | None = None) -> int:
     for j_parser in jev_sub.choices.values():
         j_parser.add_argument("--path", default=".")
     jev.set_defaults(fn=cmd_jev)
+
+    sty = sub.add_parser(
+        "style",
+        help="opt-in Caveman terse output + Sepia-lite human prose rules and anti-slop linter")
+    sty_sub = sty.add_subparsers(dest="style_cmd", required=True)
+    st_status = sty_sub.add_parser("status", help="show current terse/human style settings")
+    st_status.add_argument("--json", action="store_true")
+    st_set = sty_sub.add_parser("set", help="persist style settings in .arbor/config.json")
+    st_set.add_argument("--terse", choices=STYLE_TERSE_MODES)
+    st_set.add_argument("--human", choices=STYLE_HUMAN_MODES)
+    st_set.add_argument("--lang", choices=STYLE_LANGS)
+    st_set.add_argument("--json", action="store_true")
+    st_reset = sty_sub.add_parser("reset", help="turn terse and human styles off")
+    st_reset.add_argument("--json", action="store_true")
+    st_prompt = sty_sub.add_parser("prompt", help="print the compact directive for active modes")
+    st_prompt.add_argument("--terse", choices=STYLE_TERSE_MODES)
+    st_prompt.add_argument("--human", choices=STYLE_HUMAN_MODES)
+    st_prompt.add_argument("--lang", choices=STYLE_LANGS)
+    st_prompt.add_argument("--json", action="store_true")
+    st_check = sty_sub.add_parser("check", help="deterministic Sepia-lite anti-slop prose check")
+    st_check.add_argument("--file", help="markdown or text file to inspect")
+    st_check.add_argument("--text", help="inline text to inspect")
+    st_check.add_argument("--stdin", action="store_true", help="read text from stdin (default)")
+    st_check.add_argument("--json", action="store_true")
+    sty_sub.add_parser("hook", help="UserPromptSubmit hook (silent unless style is enabled)")
+    for s_parser in sty_sub.choices.values():
+        s_parser.add_argument("--path", default=".")
+    sty.set_defaults(fn=cmd_style)
+
+    cmp_p = sub.add_parser(
+        "compress",
+        help="compress noisy CLI output (stdin or command) and stash heavy dumps in .arbor/scratch/")
+    cmp_p.add_argument("--path", default=".")
+    cmp_p.add_argument("--label", help="short name for the stashed dump")
+    cmp_p.add_argument("--max-lines", type=int, default=80)
+    cmp_p.add_argument("--max-chars", type=int, default=6000)
+    cmp_p.add_argument("--stash", action="store_true", help="always save raw output to .arbor/scratch/")
+    cmp_p.add_argument("--stash-above", type=int, default=8000,
+                       help="auto-stash raw output larger than this many chars (default 8000)")
+    cmp_p.add_argument("--json", action="store_true")
+    cmp_p.add_argument("command", nargs=argparse.REMAINDER,
+                       help="optional command after -- to execute and compress")
+    cmp_p.set_defaults(fn=cmd_compress)
+
+    scr = sub.add_parser("scratch", help="inspect or clean heavy outputs stashed in .arbor/scratch/")
+    scr_sub = scr.add_subparsers(dest="scratch_cmd", required=True)
+    sc_ls = scr_sub.add_parser("list", help="list stashed files")
+    sc_ls.add_argument("--json", action="store_true")
+    sc_show = scr_sub.add_parser("show", help="read a bounded slice or grep a stashed file")
+    sc_show.add_argument("name")
+    sc_show.add_argument("--start", type=int, default=1)
+    sc_show.add_argument("--lines", type=int, default=60)
+    sc_show.add_argument("--pattern", help="regex filter")
+    sc_cl = scr_sub.add_parser("clean", help="remove old or all stashed files")
+    sc_cl.add_argument("--max-age-hours", type=float, default=SCRATCH_MAX_AGE_HOURS)
+    sc_cl.add_argument("--all", action="store_true")
+    sc_cl.add_argument("--json", action="store_true")
+    for sc_parser in scr_sub.choices.values():
+        sc_parser.add_argument("--path", default=".")
+    scr.set_defaults(fn=cmd_scratch)
 
     ses = sub.add_parser(
         "session",

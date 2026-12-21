@@ -345,6 +345,39 @@ OpenRouter: текст сообщения и заголовки заметок; 
 `.arbor/jev-log.jsonl` хранит стоимость и выбранные заголовки, но не текст сообщений. Любая
 ошибка, таймаут или отсутствие ключа — хук молчит, и сессия идёт как без него.
 
+## Стиль вывода: Caveman + Sepia-lite (`arbor style`)
+
+Опциональный слой без вызова модели и без лишних токенов по умолчанию (`off`):
+
+- **Caveman (`--terse lite|full|ultra|off`)** — сжимает ответы агента, убирая приветствия, оговорки и воду. Код, пути, команды, числа, ID и тексты ошибок сохраняются дословно.
+- **Sepia-lite (`--human light|docs|review|off`)** — облегчённые правила человеческого текста для PR, релиз-нотов, постмортемов и доков (удаление > добавления, конкретика вместо штампов, живой ритм).
+- **Локальный анти-слоп линтер (`style check`)** — детерминированная проверка RU/EN текста (игнорирует код-блоки): ловит клише, водянистые зачины, однообразные тройки, избыток тире и монотонный ритм.
+
+```sh
+python arbor.py style status
+python arbor.py style set --terse full --human docs --lang ru
+python arbor.py style prompt
+python arbor.py style check --file RELEASE_NOTES.md
+python arbor.py style reset
+```
+
+Для Claude Code / Codex / Cursor доступны отдельные скиллы `skills/arbor-terse/SKILL.md` и `skills/arbor-human/SKILL.md`, а в моде `mod/arbor` — опции `terseMode`, `humanMode`, `styleLang`, быстрые переключения (`stop caveman`, `caveman ultra`, `sepia docs`) и инструмент `mcp__arbor__style_check`.
+
+## Новые команды: FTS5-индекс, временные окна и сжатие CLI
+
+```sh
+python arbor.py memory index                              # кэш .arbor/memory.sqlite (SQLite FTS5, BM25)
+python arbor.py memory query "topic" --as-of 2026-09-15   # срез актуальности на дату
+python arbor.py memory query "topic" --include-superseded # включить устаревшие записи
+python arbor.py memory add --type KNW --title "..." --valid-until 2027-01-15 --provenance
+python arbor.py compress --label pytest -- pytest -q      # сжать вывод и при >8 КБ вынести сырьё в .arbor/scratch/
+python arbor.py scratch list                              # список сохранённых дампов
+python arbor.py scratch show <name> --pattern ERROR       # точечный просмотр без раздувания контекста
+python arbor.py scratch clean --all
+```
+
+Устаревшие записи (с входящим `Relations: supersedes:ID`, полем `Superseded-By:` или истёкшим `Valid-Until:`) скрываются по умолчанию в `memory query`, `memory list` и `jev entries`.
+
 ## Границы
 
 - Никакая заметка не расходует токены, пока агент её не прочитал.

@@ -46,6 +46,27 @@
       "title": "Record turns",
       "description": "Append each turn's exact tokens and the session cost to .arbor/turns.jsonl (numbers only) for arbor stats and arbor ui.",
       "default": true
+    },
+    "terseMode": {
+      "type": "string",
+      "title": "Terse output (Caveman)",
+      "description": "Reduce verbose output patterns: config (read .arbor/config.json), off, lite, full, or ultra.",
+      "options": ["config", "off", "lite", "full", "ultra"],
+      "default": "config"
+    },
+    "humanMode": {
+      "type": "string",
+      "title": "Human prose (Sepia-lite)",
+      "description": "Reduce AI-slop prose patterns: config (read .arbor/config.json), off, light, docs, or review.",
+      "options": ["config", "off", "light", "docs", "review"],
+      "default": "config"
+    },
+    "styleLang": {
+      "type": "string",
+      "title": "Style language",
+      "description": "Language of the injected style directive (ru or en).",
+      "options": ["ru", "en"],
+      "default": "ru"
     }
   }
 }

@@ -104,10 +104,20 @@ const TOOLS: Tool[] = [
     argv: () => ['session', 'save', '--stdin'],
     stdin: a => str(a.note),
   },
+  {
+    name: 'style_check',
+    description: 'Deterministic Sepia-lite anti-slop prose linter (RU/EN, no LLM). Flags AI clichés, filler openers, triplet cadence, em-dash density, and flat sentence rhythm.',
+    inputSchema: obj({ text: S('Prose to inspect (code blocks are ignored)') }, ['text']),
+    argv: () => ['style', 'check', '--stdin'],
+    stdin: a => str(a.text),
+  },
 ]
 
 // Options and session state. A reload starts both over; session.start fills them again.
-const cfg = { python: 'python', guardKb: 40, compactAt: 'auto', slim: true, jevProvider: 'arbor', jevModel: 'haiku', recordTurns: true }
+const cfg = {
+  python: 'python', guardKb: 40, compactAt: 'auto', slim: true, jevProvider: 'arbor', jevModel: 'haiku', recordTurns: true,
+  terseMode: 'config', humanMode: 'config', styleLang: 'ru',
+}
 const st = {
   root: '', // project root holding arbor.py; '' keeps the mod inert
   window: 0, // compaction target in tokens; 0 = never
@@ -115,6 +125,9 @@ const st = {
   settingsSnapshot: false, // PreCompact `session snapshot` already runs as a settings hook
   jevEnabled: false, // `arbor.py jev on`, for jevProvider=arbor
   jevLast: '',
+  stylePrompt: '', // compact Caveman + Sepia-lite directive, empty when both off
+  styleTerseOverride: '', // session-local override from "stop caveman" / "caveman <mode>"
+  styleHumanOverride: '', // session-local override from "sepia <mode>"
   compacting: false,
   guarded: new Set<string>(), // files whose whole read was answered with an outline once
 }
@@ -200,6 +213,39 @@ async function compactNow($: $) {
   }
 }
 
+async function refreshStyle($: $) {
+  if (!st.root) {
+    st.stylePrompt = ''
+    return
+  }
+  const terse = st.styleTerseOverride || (cfg.terseMode !== 'config' ? cfg.terseMode : '')
+  const human = st.styleHumanOverride || (cfg.humanMode !== 'config' ? cfg.humanMode : '')
+  const args = ['style', 'prompt', '--json', '--lang', cfg.styleLang]
+  if (terse) args.push('--terse', terse)
+  if (human) args.push('--human', human)
+  const r = await runJson<{ prompt?: string }>($, args)
+  st.stylePrompt = r?.prompt?.trim() ?? ''
+}
+
+function handleStyleToggle(text: string): boolean {
+  const low = text.trim().toLowerCase()
+  if (/^(stop caveman|normal mode|caveman off)$/.test(low)) {
+    st.styleTerseOverride = 'off'
+    return true
+  }
+  const caveman = /^\/?caveman\s+(off|lite|full|ultra)$/.exec(low)
+  if (caveman) {
+    st.styleTerseOverride = caveman[1] ?? 'off'
+    return true
+  }
+  const sepia = /^\/?sepia\s+(off|light|docs|review)$/.exec(low)
+  if (sepia) {
+    st.styleHumanOverride = sepia[1] ?? 'off'
+    return true
+  }
+  return false
+}
+
 async function warmUp($: $) {
   if (cfg.compactAt === 'auto') {
     const w = await runJson<{ window: number }>($, ['session', 'compaction', '--json'], '', 120_000)
@@ -207,6 +253,7 @@ async function warmUp($: $) {
   }
   const jev = await runJson<{ enabled: boolean }>($, ['jev', 'status', '--json'])
   st.jevEnabled = Boolean(jev?.enabled)
+  await refreshStyle($)
   const usage = await $.session.usage()
   await status($, usage.context, usage.cost?.usd)
 }
@@ -341,6 +388,9 @@ async function start($: $) {
   } catch {
     // unreadable settings: assume none
   }
+  st.styleTerseOverride = ''
+  st.styleHumanOverride = ''
+  st.stylePrompt = ''
   if (cfg.compactAt !== 'off' && cfg.compactAt !== 'auto') st.window = Number.parseInt(cfg.compactAt, 10) * 1000
   $.clock.after(0, () => void warmUp($))
 }
@@ -368,6 +418,9 @@ export const register: Register = (on, options) => {
   cfg.jevProvider = String(options.jevProvider || 'arbor')
   cfg.jevModel = String(options.jevModel || 'haiku')
   cfg.recordTurns = options.recordTurns !== false
+  cfg.terseMode = String(options.terseMode || 'config')
+  cfg.humanMode = String(options.humanMode || 'config')
+  cfg.styleLang = String(options.styleLang || 'ru')
 
   // ---- session start: find arbor.py, list the tools, read the window ----------------------
   on('session.start', async ($, e, next) => {
@@ -421,21 +474,30 @@ export const register: Register = (on, options) => {
     return r
   })
 
-  // ---- 4. lean start context: short CLAUDE.md block plus the active task --------------------
+  // ---- 4. lean start context: short CLAUDE.md block, active task, optional output style -----
   on('prompt.context', async ($, e, next) => {
-    if (!st.root || !cfg.slim) return next(e)
-    const down = slimmed(e.instructionFiles)
+    if (!st.root || (!cfg.slim && !st.stylePrompt)) return next(e)
+    const down = cfg.slim ? slimmed(e.instructionFiles) : undefined
     const r = await next(down ? { ...e, instructionFiles: down } : e)
-    const again = slimmed(r.instructionFiles)
-    const task = await activeTask($)
-    const blocks = task ? [...r.blocks.filter(b => b.name !== 'arbor'), { name: 'arbor', text: `Active task (memory/NOW.md):\n\n${task}` }] : r.blocks
+    const again = cfg.slim ? slimmed(r.instructionFiles) : undefined
+    const task = cfg.slim ? await activeTask($) : ''
+    let blocks = r.blocks.filter(b => b.name !== 'arbor-style' && (!cfg.slim || b.name !== 'arbor'))
+    if (task) blocks = [...blocks, { name: 'arbor', text: `Active task (memory/NOW.md):\n\n${task}` }]
+    if (st.stylePrompt) blocks = [...blocks, { name: 'arbor-style', text: st.stylePrompt }]
     return again && again.some((f, i) => f !== r.instructionFiles?.[i]) ? { ...r, blocks, instructionFiles: again } : { ...r, blocks }
   })
 
   // ---- 5. Jev: the notes a model matches to the prompt ride along with it -------------------
   on('prompt.submit', async ($, e, next) => {
     const text = e.text.trim()
-    if (!st.root || cfg.jevProvider === 'off' || st.settingsJevHook || !USER_ORIGINS.has(e.origin.kind) || !text || text.startsWith('/')) return next(e)
+    if (!st.root || !USER_ORIGINS.has(e.origin.kind) || !text) return next(e)
+    if (handleStyleToggle(text)) {
+      await refreshStyle($)
+      if (st.stylePrompt) $.ui.toast('arbor: output style updated', { timeoutMs: 3000 })
+      else $.ui.toast('arbor: output style off', { timeoutMs: 3000 })
+      if (text.startsWith('/')) return next(e)
+    }
+    if (cfg.jevProvider === 'off' || st.settingsJevHook || text.startsWith('/')) return next(e)
     const note = await jevNote($, text)
     return next(note ? { ...e, context: [...(e.context ?? []), note] } : e)
   })
