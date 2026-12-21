@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "context-arbor"
-version = "0.5.0"
-description = "Context Arbor: local linked project memory and session continuity for coding agents."
+version = "0.6.0"
+description = "Context Arbor: local linked project memory, SQLite FTS5, brace-aware code index, CLI compression, and session continuity for coding agents."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "renf0x" }]
-keywords = ["agents", "memory", "sessions", "obsidian", "context"]
+keywords = ["agents", "memory", "sessions", "obsidian", "context", "fts5", "cli-compression", "anti-slop"]
 
 # Python standard library only.
 dependencies = []

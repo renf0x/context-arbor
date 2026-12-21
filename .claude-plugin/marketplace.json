@@ -1,0 +1,13 @@
+{
+  "name": "context-arbor",
+  "owner": {
+    "name": "renf0x"
+  },
+  "plugins": [
+    {
+      "name": "arbor",
+      "source": "./mod/arbor",
+      "description": "Local linked project memory (SQLite FTS5 + Markdown), brace-aware code index, read guard, compaction between turns, Caveman terse mode, and Sepia-lite anti-slop linter."
+    }
+  ]
+}

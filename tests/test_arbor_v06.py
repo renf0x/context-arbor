@@ -154,6 +154,81 @@ class CompressAndScratchTest(unittest.TestCase):
         self.assertEqual(m_run.call_args.kwargs.get("cwd"), str(self.root.resolve()))
         self.assertIn("ok", out)
 
+    def test_compress_rewrite_allowlist_and_safety(self):
+        self.assertEqual(ctx._rewrite_noisy_bash("pytest -q"), "python arbor.py compress -- pytest -q")
+        self.assertEqual(ctx._rewrite_noisy_bash("npm run build"), "python arbor.py compress -- npm run build")
+        self.assertEqual(ctx._rewrite_noisy_bash("git status"), "python arbor.py compress -- git status")
+        self.assertIsNone(ctx._rewrite_noisy_bash("git status -s"))
+        self.assertIsNone(ctx._rewrite_noisy_bash("pytest -q | head -n 20"))
+        self.assertIsNone(ctx._rewrite_noisy_bash("npm test && echo done"))
+        self.assertIsNone(ctx._rewrite_noisy_bash("python arbor.py compress -- pytest"))
+        self.assertIsNone(ctx._rewrite_noisy_bash("ls -la"))
+        with mock.patch("arbor.shutil.which", return_value="/usr/local/bin/rtk"):
+            self.assertEqual(ctx._rewrite_noisy_bash("git diff", backend="auto"), "rtk git diff")
+            self.assertEqual(ctx._rewrite_noisy_bash("git diff", backend="arbor"),
+                             "python arbor.py compress -- git diff")
+
+    def test_compress_on_hook_and_off(self):
+        code, _ = run(["compress", "on", "--path", str(self.root)])
+        self.assertEqual(code, 0)
+        settings = json.loads((self.root / ".claude" / "settings.local.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(settings["hooks"]["PreToolUse"]), 1)
+        self.assertEqual(settings["hooks"]["PreToolUse"][0]["matcher"], "Bash")
+
+        event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "pytest tests/"}})
+        code, out = run(["compress", "hook", "--path", str(self.root)], stdin=event)
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["hookSpecificOutput"]["updatedInput"]["command"],
+                         "python arbor.py compress -- pytest tests/")
+
+        code, _ = run(["compress", "off", "--path", str(self.root)])
+        self.assertEqual(code, 0)
+        _, silent = run(["compress", "hook", "--path", str(self.root)], stdin=event)
+        self.assertEqual(silent, "")
+
+
+class BraceBlockEndTest(unittest.TestCase):
+    def test_jsx_ignores_braces_in_strings_and_comments(self):
+        lines = [
+            "export function Card({ title }) {",
+            "  const txt = '{ not a block }';",
+            "  // comment with }",
+            "  /* block } comment */",
+            "  return (",
+            "    <div>{title}</div>",
+            "  );",
+            "}",
+            "export function Other() { return null; }",
+        ]
+        self.assertEqual(ctx._brace_block_end(lines, 0), 8)
+        self.assertEqual(ctx._brace_block_end(lines, 8), 9)
+
+    def test_go_and_rust_regex_symbols_get_exact_bounds(self):
+        go_lines = [
+            "func Serve(",
+            "  w http.ResponseWriter,",
+            ") {",
+            "  if true {",
+            "    return",
+            "  }",
+            "}",
+            "func Next() {}",
+        ]
+        syms = ctx._regex_symbols("go", go_lines)
+        self.assertEqual([(s["n"], s["l"], s["e"]) for s in syms], [("Serve", 1, 7), ("Next", 8, 8)])
+
+        rs_lines = [
+            "pub async fn fetch(",
+            "    url: &str,",
+            ") -> Result<(), ()> {",
+            "    Ok(())",
+            "}",
+            "pub fn helper() {}",
+        ]
+        rs = ctx._regex_symbols("rust", rs_lines)
+        self.assertEqual([(s["n"], s["l"], s["e"]) for s in rs], [("fetch", 1, 5), ("helper", 6, 6)])
+
 
 if __name__ == "__main__":
     unittest.main()

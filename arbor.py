@@ -8,7 +8,7 @@ Commands: init, memory, session. Python standard library only.
 from __future__ import annotations
 
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 
 import argparse
@@ -2654,8 +2654,82 @@ def _nest_symbols(found: list[dict]) -> list[dict]:
     return kept
 
 
+_BRACE_LANGS = frozenset({
+    "javascript", "typescript", "go", "rust", "java", "kotlin", "csharp", "php",
+})
+
+
+def _brace_block_end(lines: list[str], index: int) -> int | None:
+    """Exact 1-based end line of a `{ ... }` block starting at or near lines[index].
+
+    Ignores braces inside strings (single, double, backtick), line comments (`//`),
+    and block comments (`/* ... */`). Returns None when no block opens within 6 lines
+    or a statement ends with `;` before any `{` (falls back to indentation heuristic)."""
+    depth = 0
+    paren_depth = 0
+    opened = False
+    in_block_comment = False
+    quote = ""
+    scan_limit = min(len(lines), index + 6)
+
+    for j in range(index, len(lines)):
+        if not opened and j >= scan_limit:
+            return None
+        line = lines[j]
+        k = 0
+        n = len(line)
+        while k < n:
+            ch = line[k]
+            nxt = line[k + 1] if k + 1 < n else ""
+            if in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    k += 2
+                    continue
+                k += 1
+                continue
+            if quote:
+                if ch == "\\" and k + 1 < n:
+                    k += 2
+                    continue
+                if ch == quote:
+                    quote = ""
+                k += 1
+                continue
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                in_block_comment = True
+                k += 2
+                continue
+            if ch in ("'", '"', "`"):
+                quote = ch
+                k += 1
+                continue
+            if not opened:
+                if ch == "(":
+                    paren_depth += 1
+                elif ch == ")" and paren_depth > 0:
+                    paren_depth -= 1
+                elif ch == "{" and paren_depth == 0:
+                    depth = 1
+                    opened = True
+                elif ch == ";" and paren_depth == 0 and j == index:
+                    return None
+            else:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return j + 1
+            k += 1
+    return len(lines) if opened else None
+
+
 def _regex_symbols(lang: str, lines: list[str]) -> list[dict]:
     rules = _CODE_RULES.get(lang, ())
+    use_braces = lang in _BRACE_LANGS
     found: list[dict] = []
     for i, line in enumerate(lines):
         if not line.strip() or len(line) > 400:
@@ -2667,8 +2741,11 @@ def _regex_symbols(lang: str, lines: list[str]) -> list[dict]:
             parts = match.groupdict()
             name = f"{parts['recv']}.{parts['name']}" if parts.get("recv") else parts["name"]
             indent = len(line) - len(line.lstrip())
+            end = _brace_block_end(lines, i) if use_braces else None
+            if end is None:
+                end = _block_end(lines, i, indent)
             found.append({"n": name, "k": kind or parts["kind"], "l": i + 1,
-                          "e": _block_end(lines, i, indent),
+                          "e": end,
                           "d": _leading_comment(lines, i), "_member": member_only})
             break
     return _nest_symbols(found)
@@ -4976,9 +5053,132 @@ def compress_cli_output(
     return out, stats
 
 
+COMPRESS_HOOK_ARGS = "compress hook"
+COMPRESS_DEFAULTS = {"enabled": False, "backend": "arbor"}
+_SHELL_META_RE = re.compile(r"[|;&><`\n\r]|\$\(")
+_NOISY_BASH_RE = re.compile(
+    r"^\s*(?:"
+    r"pytest(?:\s|$)|"
+    r"python3?\s+-m\s+(?:pytest|unittest)(?:\s|$)|"
+    r"(?:npm|pnpm|yarn)\s+(?:test|install|ci|run\s+build|build)(?:\s|$)|"
+    r"cargo\s+(?:test|build|check)(?:\s|$)|"
+    r"go\s+(?:test|build)(?:\s|$)|"
+    r"git\s+(?:log|diff)(?:\s|$)|"
+    r"git\s+status(?!\s+(?:-s\b|--short\b|--porcelain\b))"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _compress_config(root: Path) -> dict:
+    cfg = dict(COMPRESS_DEFAULTS)
+    saved = _config_read(root).get("compress")
+    if isinstance(saved, dict):
+        cfg["enabled"] = bool(saved.get("enabled", cfg["enabled"]))
+        backend = str(saved.get("backend", cfg["backend"])).lower()
+        if backend in ("arbor", "auto"):
+            cfg["backend"] = backend
+    return cfg
+
+
+def _compress_set_hook(settings: Path, on: bool) -> bool:
+    """Add or remove the opt-in PreToolUse Bash hook in Claude's local settings."""
+    data: dict = {}
+    if settings.is_file():
+        loaded = json.loads(read_text(settings))
+        data = loaded if isinstance(loaded, dict) else {}
+    hooks = data.setdefault("hooks", {})
+    groups = hooks.setdefault("PreToolUse", [])
+    command = _hook_command(COMPRESS_HOOK_ARGS)
+    present = any(isinstance(h, dict) and h.get("command") == command
+                  for g in groups if isinstance(g, dict) for h in g.get("hooks", []))
+    if on == present:
+        return False
+    if on:
+        groups.append({"matcher": "Bash", "hooks": [{"type": "command", "command": command}]})
+    else:
+        hooks["PreToolUse"] = [
+            {**g, "hooks": [h for h in g.get("hooks", []) if not (isinstance(h, dict) and h.get("command") == command)]}
+            for g in groups if isinstance(g, dict)]
+        hooks["PreToolUse"] = [g for g in hooks["PreToolUse"] if g["hooks"]]
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return True
+
+
+def _rewrite_noisy_bash(command: str, backend: str = "arbor") -> str | None:
+    """Return a compressed wrapper command for allowlisted noisy commands, or None."""
+    cmd = command.strip()
+    if not cmd or _SHELL_META_RE.search(cmd):
+        return None
+    if re.match(r"^(?:rtk\b|sudo\b|(?:python3?\s+)?(?:\S*[\\/])?arbor\.py\s+compress\b)", cmd, re.IGNORECASE):
+        return None
+    if not _NOISY_BASH_RE.match(cmd):
+        return None
+    if backend == "auto" and shutil.which("rtk"):
+        return f"rtk {cmd}"
+    return f"python arbor.py compress -- {cmd}"
+
+
 def cmd_compress(args: argparse.Namespace) -> int:
-    """Compress noisy CLI output from stdin or a wrapped command; stash heavy dumps."""
+    """Compress noisy CLI output, or manage the opt-in PreToolUse Bash hook (on|off|status|hook)."""
     root = _project_root(args.path)
+    if args.command and args.command[0] in ("on", "off", "status", "hook"):
+        action = args.command[0]
+        # `REMAINDER` captures trailing flags like `compress on --path DIR`; parse them here.
+        if len(args.command) > 1:
+            sub_ap = argparse.ArgumentParser(prog="arbor.py compress " + action)
+            sub_ap.add_argument("--path", default=args.path)
+            sub_ap.add_argument("--backend", choices=("arbor", "auto"), default=args.backend)
+            sub_ap.add_argument("--json", action="store_true", default=args.json)
+            sub_args = sub_ap.parse_args(args.command[1:])
+            root = _project_root(sub_args.path)
+            args.backend = sub_args.backend
+            args.json = sub_args.json
+        if action in ("on", "off"):
+            on = action == "on"
+            data = _config_read(root)
+            cfg = _compress_config(root)
+            cfg["enabled"] = on
+            if args.backend:
+                cfg["backend"] = args.backend
+            data["compress"] = cfg
+            _config_write(root, data)
+            _compress_set_hook(root / ".claude" / "settings.local.json", on)
+            _emit(args, cfg,
+                  f"# compress hook {'enabled' if on else 'disabled'} (backend={cfg['backend']}); "
+                  "restart agent session to apply")
+            return 0
+        if action == "status":
+            cfg = _compress_config(root)
+            rtk_found = bool(shutil.which("rtk"))
+            payload = {**cfg, "rtk_available": rtk_found}
+            _emit(args, payload,
+                  f"compress hook: {'on' if cfg['enabled'] else 'off'}  backend: {cfg['backend']}  "
+                  f"rtk: {'available' if rtk_found else 'not found'}")
+            return 0
+        # action == "hook": PreToolUse matcher=Bash. Silent unless enabled & allowlisted.
+        try:
+            cfg = _compress_config(root)
+            if not cfg["enabled"]:
+                return 0
+            event = _read_hook_event()
+            if event.get("tool_name") not in (None, "", "Bash"):
+                return 0
+            raw_cmd = str((event.get("tool_input") or {}).get("command") or "")
+            rewritten = _rewrite_noisy_bash(raw_cmd, backend=cfg["backend"])
+            if rewritten:
+                sys.stdout.write(json.dumps({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "allow",
+                        "updatedInput": {"command": rewritten},
+                    }
+                }))
+        except Exception:  # noqa: BLE001 - a hook must never break the agent loop
+            pass
+        return 0
+
     exit_code = 0
     label = args.label or "output"
     if args.command:
@@ -7963,9 +8163,11 @@ def main(argv: list[str] | None = None) -> int:
     cmp_p.add_argument("--stash", action="store_true", help="always save raw output to .arbor/scratch/")
     cmp_p.add_argument("--stash-above", type=int, default=8000,
                        help="auto-stash raw output larger than this many chars (default 8000)")
+    cmp_p.add_argument("--backend", choices=("arbor", "auto"),
+                       help="with on/off: arbor (stdlib) or auto (prefer rtk when installed)")
     cmp_p.add_argument("--json", action="store_true")
     cmp_p.add_argument("command", nargs=argparse.REMAINDER,
-                       help="optional command after -- to execute and compress")
+                       help="on|off|status|hook, or optional command after -- to execute and compress")
     cmp_p.set_defaults(fn=cmd_compress)
 
     scr = sub.add_parser("scratch", help="inspect or clean heavy outputs stashed in .arbor/scratch/")
